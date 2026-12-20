@@ -1,0 +1,265 @@
+<h1 align="center">C-RAG</h1>
+
+<p align="center">
+  Corrective RAG with LangGraph: grade what was retrieved, and fall back to web search when it isn't good enough.
+</p>
+
+<p align="center">
+  <img alt="Python" src="https://img.shields.io/badge/python-3.13%2B-blue">
+  <img alt="LangGraph" src="https://img.shields.io/badge/orchestration-LangGraph-1c3c3c">
+  <img alt="Ollama" src="https://img.shields.io/badge/LLM-Ollama-black">
+  <img alt="Chroma" src="https://img.shields.io/badge/vector%20store-Chroma-orange">
+  <img alt="Tavily" src="https://img.shields.io/badge/web%20search-Tavily-green">
+</p>
+
+A single-notebook implementation of **Corrective RAG (CRAG)** ([Yan et al., 2024](https://arxiv.org/abs/2401.15884)), built to understand how it works. It answers questions from five research papers in a local Chroma store. An LLM grades the retrieved chunks, and if too few are relevant, the question is rewritten and a Tavily web search adds context before the answer is generated.
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Plain RAG vs. corrective RAG](#plain-rag-vs-corrective-rag)
+- [Configuration](#configuration)
+- [Getting started](#getting-started)
+- [Notebook walkthrough](#notebook-walkthrough)
+- [Project structure](#project-structure)
+- [Tech stack](#tech-stack)
+- [Limitations and observations](#limitations-and-observations)
+
+## How it works
+
+The knowledge base is five papers in `research_papers/`: *Attention Is All You Need*, Chain-of-Thought prompting, a diffusion models paper, DINO, and a PEFT survey.
+
+```mermaid
+flowchart TD
+    A([Start: user question]) --> B[retrieve<br/>Chroma similarity search]
+    B --> C[grade_documents<br/>LLM grades each chunk yes / no]
+    C --> D{generate_or_search<br/>web_search_needed?}
+    D -- "No: more than 50% relevant" --> G[generate_answer]
+    D -- "Yes: 50% or fewer relevant,<br/>or no documents" --> E[rewrite_query<br/>LLM rewrites question for web search]
+    E --> F[web_search<br/>Tavily, appended to kept chunks]
+    F --> G
+    G --> H([END])
+
+    classDef corrective fill:#fff3cd,stroke:#b58900,color:#000;
+    class E,F corrective;
+```
+
+The highlighted nodes only run on the web search path.
+
+| Step | Node | What it does |
+| --- | --- | --- |
+| 1 | `retrieve` | Queries the Chroma store and puts the chunks in `documents`. |
+| 2 | `grade_documents` | The LLM grades each chunk `yes`/`no`. Irrelevant chunks are dropped, and `web_search_needed` is set. |
+| 3 | `generate_or_search` | Router. If 50% or fewer of the chunks were relevant, or none were retrieved, it goes to `rewrite_query`. Otherwise it goes to `generate_answer`. |
+| 4 | `rewrite_query` | Rewrites the question for web search. |
+| 5 | `web_search` | Runs Tavily and appends the results to the kept chunks. |
+| 6 | `generate_answer` | Answers from the first 4 documents. The prompt tells the LLM to say it doesn't know if the context lacks the answer. |
+
+### LangGraph state graph
+
+The nodes and edges from `agentic_rag.get_graph()`, with colors changed from LangGraph's defaults. Dotted amber lines are the conditional edges out of `grade_documents`, and amber nodes only run on the web search path.
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([__start__]):::terminal
+	retrieve(retrieve):::core
+	grade_documents(grade_documents):::core
+	rewrite_query(rewrite_query):::web
+	web_search(web_search):::web
+	generate_answer(generate_answer):::core
+	__end__([__end__]):::terminal
+	__start__ --> retrieve;
+	grade_documents -.-> generate_answer;
+	grade_documents -.-> rewrite_query;
+	retrieve --> grade_documents;
+	rewrite_query --> web_search;
+	web_search --> generate_answer;
+	generate_answer --> __end__;
+	linkStyle 1,2 stroke:#d97706,stroke-width:2px;
+	classDef core fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#0f172a;
+	classDef web fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#0f172a;
+	classDef terminal fill:#e5e7eb,stroke:#6b7280,stroke-width:2px,color:#0f172a;
+```
+
+The state (`GraphState`) holds `question`, `generation`, `web_search_needed`, and `documents`.
+
+## Plain RAG vs. corrective RAG
+
+I first built a plain chain (retrieve, then generate, no grading), then the corrective graph.
+
+| Query | Plain RAG | CRAG: chunks graded relevant | CRAG: path taken |
+| --- | --- | --- | --- |
+| "what is chain of thought prompting?" | Answered from the papers | 5 of 5 | retrieve, grade, generate |
+| "Explain self-attention in detail" | Not run | 4 of 5 | retrieve, grade, generate |
+| "What are the most popular design patterns for Agentic AI?" | "I don't know the answer." | 0 of 5 | retrieve, grade, rewrite, web search, generate |
+| "what is time series forecasting?" | "I don't know the answer." | 0 of 5 | retrieve, grade, rewrite, web search, generate |
+
+The CRAG paths come from the notebook's printed logs. Below is the final answer for one of the web search queries, copied from the notebook's saved output. It was generated by `qwen3:4b-instruct` from Tavily content and I haven't fact-checked it.
+
+<details>
+<summary><b>Sample answer: "What are the most popular design patterns for Agentic AI?"</b> (web search path, 0 of 5 chunks relevant)</summary>
+
+> The most widely used and effective design patterns in the development of agentic AI systems are:
+>
+> 1. **ReAct (Reason + Act)**  
+>    - *Description*: This foundational pattern alternates between reasoning and action in a loop: the agent thinks about its next step, performs an action (e.g., calling a tool or API), observes the result, and repeats.  
+>    - *Effectiveness*: It enables environment-aware decision-making, reduces hallucinations by grounding decisions in real-world feedback, and is widely adopted in frameworks like LangChain and AutoGPT.  
+>    - *Use Cases*: Dynamic research tasks, customer support bots, and investigative AI agents that require step-by-step reasoning and external data retrieval.
+>
+> 2. **Self-Reflection (Critique & Refinement)**  
+>    - *Description*: The agent evaluates its own outputs, identifies errors or inconsistencies, and iteratively refines its responses—mimicking human self-critique.  
+>    - *Effectiveness*: Enhances accuracy and reliability, especially in high-stakes domains where mistakes are costly.  
+>    - *Use Cases*: AI code assistants (e.g., Claude Code), content creation bots, and tutoring systems that require error correction and quality assurance.
+>
+> 3. **Planning (Plan-and-Execute)**  
+>    - *Description*: The agent formulates a structured plan of action before execution, breaking complex goals into sub-tasks. It then executes the plan sequentially, with potential re-planning if obstacles arise.  
+>    - *Effectiveness*: Prevents myopic actions, maintains focus on long-term objectives, and improves efficiency for well-structured, multi-step tasks.  
+>    - *Use Cases*: Project management, logistics, business workflow automation (e.g., “gather requirements → analyze → generate report → send email”).
+>
+> 4. **Tool Use (Tool-Integration)**  
+>    - *Description*: Enables agents to extend their capabilities by interacting with external tools (e.g., databases, APIs, calculators) during reasoning.  
+>    - *Effectiveness*: Allows agents to perform real-world actions beyond the model’s internal knowledge.  
+>    - *Use Cases*: Code generation (e.g., writing and testing code), SEO bots, and data analysis agents.
+>
+> 5. **Multi-Agent Orchestration**  
+>    - *Description*: Coordinates a team of specialized agents (e.g., planner, researcher, writer) to collaboratively solve complex, multi-domain problems.  
+>    - *Effectiveness*: Distributes cognitive load and enables division of labor, ideal for large-scale, intricate tasks.  
+>    - *Use Cases*: Financial trading, legal research, and enterprise automation where multiple perspectives are needed.
+>
+> 6. **Agentic RAG (Retrieval-Augmented Generation)**  
+>    - *Description*: Combines retrieval of external knowledge with generative reasoning to produce accurate, context-aware responses.  
+>    - *Effectiveness*: Ensures answers are grounded in up-to-date, authoritative information.  
+>    - *Use Cases*: Legal research, medical diagnosis, and content generation where factual accuracy is critical.
+>
+> **Key Insight**:  
+> These patterns are not used in isolation. Real-world agentic systems typically **combine multiple patterns**—for example, a research agent might use ReAct for dialogue, Planning to structure a task, Tool Use to query databases, and Self-Reflection to refine outputs. The most effective agentic AI systems leverage these patterns to achieve **autonomy, adaptability, and reliability** while maintaining transparency and error recovery.
+>
+> In summary, the most widely used and effective design patterns are **ReAct, Self-Reflection, Planning, Tool Use, Multi-Agent Orchestration, and Agentic RAG**, each serving distinct yet complementary roles in building robust, autonomous AI agents.
+
+</details>
+
+<details>
+<summary>Trace for the web search path ("What are the most popular design patterns for Agentic AI?")</summary>
+
+```
+---RETRIEVAL FROM VECTOR DB---
+---CHECK DOCUMENT RELEVANCE TO QUESTION---
+---GRADE: DOCUMENT NOT RELEVANT---
+---GRADE: DOCUMENT NOT RELEVANT---
+---GRADE: DOCUMENT NOT RELEVANT---
+---GRADE: DOCUMENT NOT RELEVANT---
+---GRADE: DOCUMENT NOT RELEVANT---
+---SEVERAL DOCUMENTS (100.0%) ARE NOT RELEVANT TO QUESTION - WEB SEARCH NEEDED---
+---ASSESS GRADED DOCUMENTS---
+---DECISION: SOME or ALL DOCUMENTS ARE NOT RELEVANT TO QUESTION, REWRITE QUERY---
+---REWRITE QUERY---
+---WEB SEARCH---
+---GENERATE ANSWER---
+```
+
+</details>
+
+## Configuration
+
+| Component | Setting |
+| --- | --- |
+| PDF loading | `DirectoryLoader` + `PyMuPDFLoader` over `./research_papers` (62 pages from 5 PDFs) |
+| Chunking | `RecursiveCharacterTextSplitter`, `chunk_size=4000`, `chunk_overlap=300` (100 chunks) |
+| Embeddings | Ollama `nomic-embed-text:latest` |
+| Vector store | Chroma, collection `rag_db`, cosine distance, persisted to `./rag_db` |
+| Retriever | `similarity_score_threshold`, `k=5`, `score_threshold=0.35` |
+| Grader | `qwen3:4b-instruct` via `ChatOllama`, `temperature=0`, structured output (`GradeDocuments.binary_score`: `'yes'` or `'no'`) |
+| Grader prompt | Lenient: a chunk only needs to be useful supporting context, and only clearly irrelevant chunks get `no` |
+| Routing threshold | `RELEVANCE_THRESHOLD = 0.5` |
+| Query rewriter | `qwen3:4b-instruct`, `temperature=0`, prompted to reason about intent before rewriting for web search |
+| Web search | `TavilySearch` as a tool (`search_web`), `max_results=6`, `search_depth="advanced"`, raw content included, empty results dropped |
+| Generator | `qwen3:4b-instruct`, `temperature=0`, `num_ctx=16384`, context limited to `documents[:4]` |
+
+## Getting started
+
+**Prerequisites:** Python 3.13 or newer, [Ollama](https://ollama.com) running locally, and a [Tavily](https://tavily.com) API key.
+
+**1. Install dependencies.** The repo has a `uv.lock`, so I use `uv`:
+
+```bash
+uv sync
+```
+
+**2. Pull the Ollama models:**
+
+```bash
+ollama pull nomic-embed-text
+ollama pull qwen3:4b-instruct
+```
+
+**3. Add your Tavily key.** Create a `.env` file in the project root:
+
+```
+TAVILY_API_KEY=your_tavily_key
+```
+
+**4. Add PDFs.** The notebook loads every PDF in `./research_papers`. The five papers above are what I used.
+
+**5. Run the notebook.** Open `main.ipynb` with the environment `uv` created, and run the cells from top to bottom. Then call the graph:
+
+```python
+response = agentic_rag.invoke({"question": "what is chain of thought prompting?"})
+print(response["generation"])
+```
+
+Rerunning the cell that builds the Chroma store adds the chunks to `./rag_db` again.
+
+## Notebook walkthrough
+
+| Section | What happens |
+| --- | --- |
+| Setup and ingestion | Load the key, create the embeddings, load and split the PDFs, build the Chroma store and retriever |
+| Retriever checks | Run a few queries to see what comes back |
+| Query Retrieval Grader Workflow | Build the grader chain and test it on retrieved chunks |
+| QA RAG Workflow | Build and test the plain retrieve-and-generate chain |
+| Query Rephraser | Build the question rewriter |
+| Web Search | Wrap Tavily as a tool |
+| Agent State Schema and nodes | Define `GraphState`, the node functions, and the router |
+| Graph | Wire the nodes into a `StateGraph`, compile it, draw it, and run the four example queries |
+
+## Project structure
+
+```
+.
+├── main.ipynb          # the full implementation
+├── pyproject.toml      # project metadata and dependencies
+├── uv.lock             # locked dependency versions
+├── README.md
+├── research_papers/    # source PDFs
+│   ├── attention.pdf
+│   ├── chain_of_thought.pdf
+│   ├── diffusion.pdf
+│   ├── dino.pdf
+│   └── peft.pdf
+└── rag_db/             # persisted Chroma vector store (generated by the notebook)
+```
+
+## Tech stack
+
+| Area | What I used |
+| --- | --- |
+| Language | Python 3.13 or newer |
+| Orchestration | LangGraph (`StateGraph`), LangChain |
+| LLM and embeddings | Ollama via `langchain-ollama` |
+| Vector store | Chroma via `langchain-chroma` |
+| PDF loading | PyMuPDF via `langchain-community` |
+| Web search | Tavily via `langchain-tavily` |
+| Environment | `python-dotenv`, `ipykernel`, `uv` |
+
+## Limitations and observations
+
+- **Simplified CRAG.** A binary relevance grade, a single threshold, and web search as the only corrective action. The [paper](https://arxiv.org/abs/2401.15884) uses a lightweight retrieval evaluator that returns a confidence degree, and a decompose-then-recompose step that filters irrelevant content out of retrieved documents. This project implements neither.
+- **The grader is the weak point.** It is a 4B-parameter local model. In the notebook's grader test it graded only 2 of the 5 chunks retrieved for "What is PEFT?" as relevant, even though the PEFT survey is in the corpus. With the 0.5 threshold, that would send the question to web search. That test ran the grader directly, not through the full graph.
+- **Rewriter output.** The rewriter's raw output begins with `Improved question:` and is used as the new question as-is.
+- **Web results join the kept chunks.** On the web path, Tavily results are appended after the kept chunks, and generation only uses the first 4 documents.
+- **No tests or benchmarks.**
